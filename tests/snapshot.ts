@@ -1,11 +1,10 @@
-import { defineCheck } from 'orca/testing'
-import { DEFAULT_ACCOUNT_POLICY, DEFAULT_GUARD_SETTINGS, type GuardSnapshot } from './types'
+import { DEFAULT_ACCOUNT_POLICY, DEFAULT_GUARD_SETTINGS, type GuardSnapshot } from '../src/types'
 
-const BASE_TIME = 1_800_000_000_000
+const BASE_TIME = Date.now()
 
-function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
+export function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
   return {
-    version: '1.1.1',
+    version: '1.2.0',
     updatedAt: BASE_TIME,
     cliOk: true,
     cliError: null,
@@ -95,8 +94,18 @@ function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
       summary: '部分保护：存在需关注的环境风险或人工确认项',
       items: [
         { id: 'orca-runtime', label: 'Orca 运行状态', status: 'ok', detail: '运行正常（v1.4.324）' },
-        { id: 'system-default', label: '系统默认 Codex 账号', status: 'warning', detail: '当前为受保护账号' },
-        { id: 'orca-builtin-autoswitch', label: 'Orca 内置自动切号设置', status: 'manual', detail: '需人工确认' }
+        {
+          id: 'system-default',
+          label: '系统默认 Codex 账号',
+          status: 'warning',
+          detail: '当前为受保护账号'
+        },
+        {
+          id: 'orca-builtin-autoswitch',
+          label: 'Orca 内置自动切号设置',
+          status: 'manual',
+          detail: '需人工确认'
+        }
       ]
     },
     logs: [
@@ -113,56 +122,3 @@ function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
     ...overrides
   }
 }
-
-export default defineCheck({
-  monitorOnly: {
-    requests: {
-      'guard.getSnapshot': () => makeSnapshot()
-    }
-  },
-  breachedWithWorkingAgent: {
-    requests: {
-      'guard.getSnapshot': () => {
-        const base = makeSnapshot({
-          config: {
-            monitoringEnabled: true,
-            mode: 'auto_protect',
-            fallbackAccountId: 'acc-own',
-            globalPausedUntil: null,
-            policies: {
-              'acc-friend-1': { ...DEFAULT_ACCOUNT_POLICY, protected: true },
-              'acc-own': { ...DEFAULT_ACCOUNT_POLICY, protected: false }
-            }
-          },
-          workingCodexAgents: [
-            {
-              sessionId: 'sess-1',
-              title: 'Refactor API client',
-              workspace: 'sample-workspace',
-              kind: 'chat'
-            }
-          ]
-        })
-        base.accounts[0] = {
-          ...base.accounts[0],
-          state: 'breached',
-          latchedProtected: true,
-          sessionRemaining: 8,
-          rapidBurnDetected: true,
-          stateReason: '已跌破保留线（5h 剩余 8% ≤ 10%）'
-        }
-        return base
-      }
-    }
-  },
-  cliError: {
-    requests: {
-      'guard.getSnapshot': () =>
-        makeSnapshot({
-          cliOk: false,
-          cliError: 'runtime_unavailable: Orca runtime is restarting',
-          accounts: []
-        })
-    }
-  }
-})

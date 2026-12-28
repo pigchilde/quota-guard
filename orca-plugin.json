@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "quota-guard",
   "name": "Quota Guard",
-  "version": "1.1.1",
-  "description": "Monitor Orca Codex multi-account quotas, alert on rapid burn, and auto-switch back to your fallback account before exhausting shared accounts.",
+  "version": "1.2.0",
+  "description": "Monitor Codex quotas across Orca accounts, get rapid usage alerts, and automatically switch to an eligible account before shared quotas run out.",
   "author": {
     "name": "Wynn King Wang",
     "url": "https://github.com/pigchilde"
@@ -28,8 +28,9 @@
           "viewBox": "0 0 24 24",
           "path": "M10 4 C11 2 13 0.7 15.3 0.6 Q16.4 0.5 15.9 1.5 L15 4.3 C19 5.6 22 9.3 22 12 Q22 13.6 21 14.5 Q22.6 17.2 19 18.4 Q19 20 21 21.7 Q18 23.3 15.4 22 Q13.7 23.2 12 23.6 Q10.3 23.2 8.6 22 Q6 23.3 3 21.7 Q5 20 5 18.4 Q1.4 17.2 3 14.5 Q2 13.6 2 12 C2 9.3 5 5 10 4 Z M4 11 C6 11 9.9 7.6 8.2 7 C6.6 6.4 3 10.1 4 11 Z M20 11 C21 10.1 17.4 6.4 15.8 7 C14.1 7.6 18 11 20 11 Z M3.8 13.6 Q6.8 13.2 7.9 14.5 L12 13.4 L16.1 14.5 Q17.2 13.2 20.2 13.6 C19.4 10.6 16.1 12.5 14 10.9 Q12 9.8 10 10.9 C7.9 12.5 4.6 10.6 3.8 13.6 Z M7.2 17.8 Q8.4 20.6 12 21.9 Q15.6 20.6 16.8 17.8 Q15.5 17.2 15.6 16 L12 15 L8.4 16 Q8.5 17.2 7.2 17.8 Z M8.5 8.8 A1.15 1.15 0 1 0 8.5 11.1 A1.15 1.15 0 1 0 8.5 8.8 Z M15.5 8.8 A1.15 1.15 0 1 0 15.5 11.1 A1.15 1.15 0 1 0 15.5 8.8 Z M9 19 A3 3 0 0 1 15 19 H13.6 A1.6 1.6 0 0 0 10.4 19 Z M10.6 11.5 H13.4 C13.4 13.5 10.6 13.5 10.6 11.5 Z"
         },
-        "entry": "src/panel.tsx",
-        "ui": "components"
+        "entry": "src/panel.ts",
+        "ui": "html",
+        "whenHidden": "keep"
       }
     ],
     "commands": [

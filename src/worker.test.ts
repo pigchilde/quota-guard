@@ -123,6 +123,7 @@ describe('Quota Guard worker', () => {
     const cliState = {
       activeAccountId: 'friend-1',
       friend1SessionUsed: 20,
+      selectShouldFail: false,
       selectCalls: [] as string[]
     }
     let controller: GuardWorkerController | null = null
