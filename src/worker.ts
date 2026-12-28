@@ -32,7 +32,7 @@ import {
 const CONFIG_STORAGE_KEY = 'guard.config.v1'
 const RUNTIME_STORAGE_KEY = 'guard.runtime.v1'
 const STATUS_BAR_ID = 'quota-guard-status'
-const PLUGIN_VERSION = '1.1.0'
+const PLUGIN_VERSION = '1.1.1'
 const MAX_LOGS = 100
 const NOTIFICATION_COOLDOWN_MS = 3 * 60 * 1000
 const ENV_CHECK_TTL_MS = 5 * 60 * 1000

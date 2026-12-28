@@ -5,7 +5,7 @@ const BASE_TIME = 1_800_000_000_000
 
 function makeSnapshot(overrides: Partial<GuardSnapshot> = {}): GuardSnapshot {
   return {
-    version: '1.1.0',
+    version: '1.1.1',
     updatedAt: BASE_TIME,
     cliOk: true,
     cliError: null,

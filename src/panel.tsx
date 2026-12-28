@@ -776,7 +776,7 @@ export default function Panel() {
     <Stack gap="md">
       <Row justify="between" align="center">
         <Row gap="sm" align="center">
-          <Image src="assets/quota-guard-icon.png" alt="" size="xs" fit="contain" />
+          <Image src="assets/icon.png" alt="" size="xs" fit="contain" />
           <Row gap="xs" align="center" wrap>
             <Heading level={2}>Quota Guard</Heading>
             {data && (

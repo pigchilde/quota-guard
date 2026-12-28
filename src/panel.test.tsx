@@ -8,7 +8,7 @@ afterEach(() => panel?.unmount())
 function fixtureSnapshot(mode: 'monitor_only' | 'auto_protect' = 'monitor_only'): GuardSnapshot {
   const now = 1_800_000_000_000
   return {
-    version: '1.1.0',
+    version: '1.1.1',
     updatedAt: now,
     cliOk: true,
     cliError: null,
@@ -131,7 +131,7 @@ describe('Quota Guard panel', () => {
     panel = await mount(panelModule, { host })
 
     assert.ok(panel.find({ text: /Quota Guard/ }))
-    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/quota-guard-icon.png')
+    assert.equal(panel.find({ type: 'Image' })?.props.src, 'assets/icon.png')
     assert.ok(panel.find({ text: /alic\*\*\*@example\.com/ }))
     assert.ok(panel.find({ text: /当前为仅监控模式/ }))
 
