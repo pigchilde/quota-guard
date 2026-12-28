@@ -168,7 +168,8 @@ describe('Quota Guard worker', () => {
     assert.ok(host.callsOf('notifications.show').length >= 1)
     assert.ok(host.callsOf('statusBar.update').length >= 1)
 
-    // 4. Simulate external switch-back to protected friend-1 -> fastCheck corrects it!
+    // Fast check must still correct an external switch-back without a fallback.
+    await worker.request('guard.setFallbackAccount', { accountId: null })
     cliState.activeAccountId = 'friend-1'
     await controller!.runFastCheck()
     assert.deepEqual(cliState.selectCalls, ['own-1', 'own-1'])

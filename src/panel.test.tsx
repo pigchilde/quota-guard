@@ -8,7 +8,7 @@ afterEach(() => panel?.unmount())
 function fixtureSnapshot(mode: 'monitor_only' | 'auto_protect' = 'monitor_only'): GuardSnapshot {
   const now = 1_800_000_000_000
   return {
-    version: '1.0.0',
+    version: '1.1.0',
     updatedAt: now,
     cliOk: true,
     cliError: null,
@@ -84,6 +84,38 @@ function fixtureSnapshot(mode: 'monitor_only' | 'auto_protect' = 'monitor_only')
 }
 
 describe('Quota Guard panel', () => {
+  test('previews continuous slider edits across refreshes and saves one patch', async () => {
+    const saved: unknown[] = []
+    const host = mockHost({
+      requests: {
+        'guard.getSnapshot': () => fixtureSnapshot(),
+        'guard.updateAccountPolicy': (input: any) => {
+          saved.push(input)
+          const next = fixtureSnapshot()
+          Object.assign(next.accounts[0].policy, input.patch)
+          return next
+        }
+      }
+    })
+    panel = await mount(panelModule, { host })
+    await panel.select({ label: 'Quota Guard 导航' }, 'rules')
+    const slider = { label: '5 小时预警阈值（剩余 %）' }
+    await panel.slide(slider, 36)
+    await panel.slide(slider, 37)
+    await panel.slide({ label: '每周预警阈值（剩余 %）' }, 23)
+    await panel.post('guard.updated', fixtureSnapshot())
+    assert.equal(panel.valueOf(slider), 37)
+    assert.equal(saved.length, 0)
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    await panel.rerender()
+    assert.deepEqual(saved, [{
+      accountId: 'friend-1',
+      patch: { sessionWarningPercent: 37, weeklyWarningPercent: 23 }
+    }])
+    assert.equal(panel.valueOf(slider), 37)
+    assert.deepEqual(panel.errors, [])
+  })
+
   test('renders overview, switches tabs cleanly, and enables auto-protect without warnings', async () => {
     let currentMode: 'monitor_only' | 'auto_protect' = 'monitor_only'
     const host = mockHost({

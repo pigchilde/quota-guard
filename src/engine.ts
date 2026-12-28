@@ -20,7 +20,7 @@ export interface GuardNotificationIntent {
   level: 'info' | 'warning' | 'danger' | 'success'
 }
 
-export interface SwitchToFallbackIntent {
+export interface SwitchIntent {
   fromAccountId: string
   fromMaskedEmail: string
   toAccountId: string
@@ -36,6 +36,7 @@ export interface StatusBarPresentation {
 }
 
 export interface EvaluateInput {
+  random?: () => number
   now: number
   rawSnapshot: RawOrcaAccountSnapshot | null
   cliError: string | null
@@ -54,7 +55,7 @@ export interface EvaluateResult {
   accounts: AccountView[]
   nextLatchedProtectedIds: Set<string>
   nextLastValidReadings: Record<string, RawQuotaReading>
-  switchIntent: SwitchToFallbackIntent | null
+  switchIntent: SwitchIntent | null
   notifications: GuardNotificationIntent[]
   newLogs: ProtectionLogEntry[]
   envCheck: EnvironmentCheckReport
@@ -189,8 +190,8 @@ export function buildEnvironmentCheckReport(input: {
     items.push({
       id: 'fallback-account',
       label: '我的备用账号',
-      status: 'danger',
-      detail: '尚未设置备用账号，达到阈值时无法自动切换'
+      status: 'warning',
+      detail: '未设置备用账号，仍可随机切换到符合条件的其他账号'
     })
   } else if (fallback.policy.protected) {
     items.push({
@@ -400,6 +401,19 @@ export function computeStatusBar(input: {
   }
 }
 
+function chooseSwitchTarget(accounts: AccountView[], now: number, random: () => number) {
+  // Unprotected accounts also need two fresh readings above their warning thresholds.
+  const eligible = accounts.filter((a) =>
+    !a.isActive && !a.latchedProtected && !a.rapidBurnDetected &&
+    (a.policy.pausedUntil === null || a.policy.pausedUntil <= now) &&
+    a.readingStatus === 'ok' && !a.isStale && !a.inSwitchGrace &&
+    a.sessionRemaining !== null && a.sessionRemaining > a.policy.sessionWarningPercent &&
+    a.weeklyRemaining !== null && a.weeklyRemaining > a.policy.weeklyWarningPercent
+  )
+  const pool = eligible.filter((a) => !a.isFallback)
+  return pool.length ? pool[Math.floor(random() * pool.length)] : eligible.find((a) => a.isFallback)
+}
+
 export function evaluateSnapshot(input: EvaluateInput): EvaluateResult {
   const {
     now,
@@ -465,7 +479,9 @@ export function evaluateSnapshot(input: EvaluateInput): EvaluateResult {
     const sessionRemaining = valid ? toRemaining(effectiveReading.sessionUsedPercent) : null
     const weeklyRemaining = valid ? toRemaining(effectiveReading.weeklyUsedPercent) : null
     const rapidBurnDetected =
-      !inSwitchGrace && valid ? detectRapidBurn(lastValidReadings[acc.id], effectiveReading) : false
+      !inSwitchGrace && valid &&
+      (detectRapidBurn(lastValidReadings[acc.id], effectiveReading) ||
+        (prevView?.rapidBurnDetected === true && prevView.readingUpdatedAt === effectiveReading.updatedAt))
 
     if (!inSwitchGrace && valid) {
       nextLastValid[acc.id] = effectiveReading
@@ -618,10 +634,9 @@ export function evaluateSnapshot(input: EvaluateInput): EvaluateResult {
   }
 
   // Decide whether to auto-switch away from a protected/latched active account.
-  let switchIntent: SwitchToFallbackIntent | null = null
+  let switchIntent: SwitchIntent | null = null
   if (config.monitoringEnabled && !globallyPaused && config.mode === 'auto_protect') {
     const activeAcc = accounts.find((a) => a.isActive)
-    const fallbackAcc = accounts.find((a) => a.id === config.fallbackAccountId)
 
     const activeNeedsProtection =
       activeAcc &&
@@ -630,23 +645,25 @@ export function evaluateSnapshot(input: EvaluateInput): EvaluateResult {
       (activeAcc.state === 'protected' || activeAcc.state === 'breached' || activeAcc.latchedProtected)
 
     if (activeNeedsProtection) {
-      if (fallbackAcc && fallbackAcc.id !== activeAcc.id && !fallbackAcc.latchedProtected) {
+      const target = cliError ? undefined : chooseSwitchTarget(accounts, now, input.random ?? Math.random)
+      if (target) {
         const wasAlreadyLatched = latchedProtectedIds.has(activeAcc.id)
+        const cause = wasAlreadyLatched
+          ? `检测到受保护账号 ${activeAcc.maskedEmail} 被重新选中`
+          : `${activeAcc.maskedEmail} ${activeAcc.stateReason}`
         switchIntent = {
           fromAccountId: activeAcc.id,
           fromMaskedEmail: activeAcc.maskedEmail,
-          toAccountId: fallbackAcc.id,
-          toMaskedEmail: fallbackAcc.maskedEmail,
+          toAccountId: target.id,
+          toMaskedEmail: target.maskedEmail,
           reason: wasAlreadyLatched ? 'anti_switch_back' : 'threshold_protection',
-          detail: wasAlreadyLatched
-            ? `检测到受保护账号 ${activeAcc.maskedEmail} 被重新选中，自动切回 ${fallbackAcc.maskedEmail}`
-            : `${activeAcc.maskedEmail} ${activeAcc.stateReason}，自动切回 ${fallbackAcc.maskedEmail}`
+          detail: `${cause}，${target.isFallback ? '切换到备用账号' : '随机切换到'} ${target.maskedEmail}`
         }
-      } else if (!fallbackAcc) {
+      } else {
         notifications.push({
-          key: `no-fallback:${activeAcc.id}`,
+          key: `no-target:${activeAcc.id}`,
           title: 'Quota Guard 无法自动切号',
-          body: `${activeAcc.maskedEmail} 已触发保护，但尚未配置备用账号。`,
+          body: `${activeAcc.maskedEmail} 已触发保护，当前没有可安全切换的账号，请检查额度和读数。`,
           level: 'danger'
         })
       }

@@ -200,6 +200,44 @@ async function selectFallback(accountId: string): Promise<void> {
   if (next) set(snapshotAtom, next)
 }
 
+// Keep edits visible across background snapshots until the latest save completes.
+const draftsAtom = atom<Record<string, Partial<AccountPolicy>>>({})
+const timers = new Map<string, ReturnType<typeof setTimeout>>()
+const saving = new Set<string>()
+
+function editThreshold(id: string, patch: Partial<AccountPolicy>) {
+  const drafts = read(draftsAtom)
+  set(draftsAtom, { ...drafts, [id]: { ...drafts[id], ...patch } })
+  clearTimeout(timers.get(id))
+  timers.set(id, setTimeout(() => {
+    timers.delete(id)
+    void saveThresholds(id)
+  }, 250))
+}
+
+async function saveThresholds(id: string): Promise<void> {
+  const patch = read(draftsAtom)[id]
+  if (!patch || saving.has(id)) return
+  saving.add(id)
+  try {
+    const next = await plugin.request('guard.updateAccountPolicy', { accountId: id, patch })
+    const current = read(snapshotAtom)
+    if (!current || next.updatedAt >= current.updatedAt) set(snapshotAtom, next)
+  } catch (err) {
+    set(noticeAtom, { tone: 'danger', text: `阈值保存失败：${String(err)}` })
+  } finally {
+    saving.delete(id)
+    const drafts = read(draftsAtom)
+    if (drafts[id] === patch) {
+      const remaining = { ...drafts }
+      delete remaining[id]
+      set(draftsAtom, remaining)
+    } else if (!timers.has(id)) {
+      void saveThresholds(id)
+    }
+  }
+}
+
 async function updatePolicy(accountId: string, patch: Partial<AccountPolicy>): Promise<void> {
   const next = await runAction(() =>
     plugin.request('guard.updateAccountPolicy', { accountId, patch })
@@ -224,6 +262,13 @@ async function clearLogs(): Promise<void> {
 
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
+    { dispose() {
+      for (const [id, timer] of timers) {
+        clearTimeout(timer)
+        timers.delete(id)
+        void saveThresholds(id)
+      }
+    } },
     plugin.on('guard.updated', (next) => {
       set(snapshotAtom, next)
     })
@@ -349,9 +394,9 @@ function OverviewTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
       )}
 
       {!data.config.fallbackAccountId && (
-        <Callout tone="warning" title="请先设置“我的备用账号”" icon="warning">
+        <Callout tone="warning" title="未设置备用账号" icon="warning">
           <Text size="xs">
-            前往“策略”页指定自己的账号，触发保护时才能自动切换。
+            仍可随机切换到符合条件的账号。可在“策略”页设置备用账号。
           </Text>
         </Callout>
       )}
@@ -464,6 +509,7 @@ function OverviewTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
 }
 
 function RulesTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
+  const drafts = read(draftsAtom)
   const fallbackOptions = [
     { value: '__none__', label: '未设置备用账号' },
     ...data.accounts.map((a) => ({
@@ -489,7 +535,7 @@ function RulesTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
             {
               value: 'auto_protect',
               label: '自动保护模式',
-              description: '触发阈值自动切回备用账号 + 防回切纠正 + 终端新任务拦截'
+              description: '触发保护后随机切换到可用账号 + 防回切纠正 + 终端新任务拦截'
             }
           ]}
           onChange={(val) => {
@@ -502,7 +548,7 @@ function RulesTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
 
       <Card
         title="我的备用账号"
-        description="受保护账号触发阈值后将自动切到此账号（选中后自动设为不限制）。"
+        description="优先随机选择两个窗口剩余额度均高于预警线的其他账号。没有候选时才尝试备用账号，备用账号也须满足相同条件。选为备用后自动关闭该账号的额度保护。"
       >
         <Select
           label="备用账号"
@@ -546,75 +592,75 @@ function RulesTab({ data, busy }: { data: GuardSnapshot; busy: boolean }) {
                   <Stack gap="sm">
                     <Slider
                       label="5 小时预警阈值（剩余 %）"
-                      value={acc.policy.sessionWarningPercent}
+                      value={drafts[acc.id]?.sessionWarningPercent ?? acc.policy.sessionWarningPercent}
                       min={10}
                       max={60}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { sessionWarningPercent: value })
+                        editThreshold(acc.id, { sessionWarningPercent: value })
                       }
                     />
                     <Slider
                       label="5 小时自动切换阈值（剩余 %）"
-                      value={acc.policy.sessionProtectPercent}
+                      value={drafts[acc.id]?.sessionProtectPercent ?? acc.policy.sessionProtectPercent}
                       min={5}
                       max={50}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { sessionProtectPercent: value })
+                        editThreshold(acc.id, { sessionProtectPercent: value })
                       }
                     />
                     <Slider
                       label="5 小时最低保留线（越线强提醒 %）"
-                      value={acc.policy.sessionReservePercent}
+                      value={drafts[acc.id]?.sessionReservePercent ?? acc.policy.sessionReservePercent}
                       min={5}
                       max={30}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { sessionReservePercent: value })
+                        editThreshold(acc.id, { sessionReservePercent: value })
                       }
                     />
                     <Separator />
                     <Slider
                       label="每周预警阈值（剩余 %）"
-                      value={acc.policy.weeklyWarningPercent}
+                      value={drafts[acc.id]?.weeklyWarningPercent ?? acc.policy.weeklyWarningPercent}
                       min={10}
                       max={50}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { weeklyWarningPercent: value })
+                        editThreshold(acc.id, { weeklyWarningPercent: value })
                       }
                     />
                     <Slider
                       label="每周自动切换阈值（剩余 %）"
-                      value={acc.policy.weeklyProtectPercent}
+                      value={drafts[acc.id]?.weeklyProtectPercent ?? acc.policy.weeklyProtectPercent}
                       min={5}
                       max={40}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { weeklyProtectPercent: value })
+                        editThreshold(acc.id, { weeklyProtectPercent: value })
                       }
                     />
                     <Slider
                       label="每周最低保留线（越线强提醒 %）"
-                      value={acc.policy.weeklyReservePercent}
+                      value={drafts[acc.id]?.weeklyReservePercent ?? acc.policy.weeklyReservePercent}
                       min={5}
                       max={30}
-                      step={5}
+                      step={1}
                       showValue
                       disabled={busy}
                       onChange={(value) =>
-                        void updatePolicy(acc.id, { weeklyReservePercent: value })
+                        editThreshold(acc.id, { weeklyReservePercent: value })
                       }
                     />
                     <Switch

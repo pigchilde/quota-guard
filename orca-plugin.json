@@ -3,7 +3,7 @@
   "id": "quota-guard",
   "name": "Quota Guard",
   "icon": "assets/quota-guard-icon.png",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Monitor Orca Codex multi-account quotas, alert on rapid burn, and auto-switch back to your fallback account before exhausting shared accounts.",
   "author": {
     "name": "Wynn King Wang",

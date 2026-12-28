@@ -146,8 +146,68 @@ describe('Quota Guard state machine', () => {
     assert.equal(f1.state, 'protected')
     assert.equal(f1.latchedProtected, true)
     assert.ok(res.switchIntent)
-    assert.equal(res.switchIntent?.toAccountId, 'own-1')
+    assert.equal(res.switchIntent?.toAccountId, 'friend-2')
     assert.equal(res.switchIntent?.reason, 'threshold_protection')
+  })
+
+  function triggeredInput() {
+    const rawSnapshot = sampleRawSnapshot()
+    rawSnapshot.readingsByAccountId['friend-1'].sessionUsedPercent = 70
+    return {
+      now: NOW, rawSnapshot, cliError: null, config: sampleConfig(),
+      settings: DEFAULT_GUARD_SETTINGS, previousAccounts: [],
+      latchedProtectedIds: new Set<string>(), lastValidReadings: {},
+      lastSwitchAt: null, lastSwitchTargetId: null, orcaStatus: null, pairedEnvironments: []
+    }
+  }
+
+  test('samples both eligible accounts without a configured fallback', () => {
+    const input = triggeredInput()
+    input.config.fallbackAccountId = null
+    for (const [draw, expected] of [[0, 'friend-2'], [0.499, 'friend-2'], [0.5, 'own-1'], [0.999, 'own-1']] as const) {
+      assert.equal(evaluateSnapshot({ ...input, random: () => draw }).switchIntent?.toAccountId, expected)
+    }
+  })
+
+  test('uses fallback only when the ordinary candidate fails a safety check', () => {
+    for (const patch of [
+      { sessionUsedPercent: 65 }, { weeklyUsedPercent: 80 },
+      { weeklyUsedPercent: null }, { updatedAt: NOW - 86400_000 }, { status: 'error' }
+    ]) {
+      const input = triggeredInput()
+      Object.assign(input.rawSnapshot.readingsByAccountId['friend-2'], patch)
+      assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
+    }
+    const input = triggeredInput()
+    input.config.policies['friend-2'].pausedUntil = NOW + 1000
+    assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
+    input.rawSnapshot.readingsByAccountId['own-1'].weeklyUsedPercent = 80
+    const result = evaluateSnapshot(input)
+    assert.equal(result.switchIntent, null)
+    assert.ok(result.notifications.some((n) => n.key === 'no-target:friend-1'))
+  })
+
+  test('respects individual warning thresholds and failed refreshes', () => {
+    const input = triggeredInput()
+    input.config.policies['friend-2'].weeklyWarningPercent = 50
+    input.rawSnapshot.readingsByAccountId['friend-2'].weeklyUsedPercent = 50
+    assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
+    assert.equal(evaluateSnapshot({ ...input, cliError: 'timeout' }).switchIntent, null)
+  })
+
+  test('keeps rapid burn exclusion when fast check reuses the same reading', () => {
+    const input = triggeredInput()
+    const reading = input.rawSnapshot.readingsByAccountId['friend-2']
+    const prev = { ...reading, updatedAt: NOW - 30000 }
+    reading.sessionUsedPercent = 15
+    const first = evaluateSnapshot({ ...input, lastValidReadings: { 'friend-2': prev } })
+    assert.equal(first.switchIntent?.toAccountId, 'own-1')
+    const next = evaluateSnapshot({
+      ...input, previousAccounts: first.accounts, lastValidReadings: first.nextLastValidReadings,
+      latchedProtectedIds: first.nextLatchedProtectedIds
+    })
+    assert.equal(next.switchIntent?.toAccountId, 'own-1')
+    assert.equal(next.switchIntent?.reason, 'anti_switch_back')
   })
 
   test('never switches in monitor_only mode even when breached', () => {

@@ -10,7 +10,7 @@ import {
   evaluateSnapshot,
   isGlobalPaused,
   type GuardNotificationIntent,
-  type SwitchToFallbackIntent
+  type SwitchIntent
 } from './engine'
 import type { PausePreset, SwitchFallbackResult, UpdateAccountPolicyInput } from './protocol'
 import {
@@ -32,7 +32,7 @@ import {
 const CONFIG_STORAGE_KEY = 'guard.config.v1'
 const RUNTIME_STORAGE_KEY = 'guard.runtime.v1'
 const STATUS_BAR_ID = 'quota-guard-status'
-const PLUGIN_VERSION = '1.0.0'
+const PLUGIN_VERSION = '1.1.0'
 const MAX_LOGS = 100
 const NOTIFICATION_COOLDOWN_MS = 3 * 60 * 1000
 const ENV_CHECK_TTL_MS = 5 * 60 * 1000
@@ -312,7 +312,7 @@ export function createGuardWorker(
     return snap
   }
 
-  async function executeSwitch(intent: SwitchToFallbackIntent): Promise<boolean> {
+  async function executeSwitch(intent: SwitchIntent): Promise<boolean> {
     if (switchInFlight || disposed) return false
     switchInFlight = true
     try {
@@ -324,7 +324,7 @@ export function createGuardWorker(
           rawSnapshot = { ...rawSnapshot, activeAccountId: intent.toAccountId }
         }
         const title =
-          intent.reason === 'anti_switch_back' ? '防回切纠正' : '已自动切换备用账号'
+          intent.reason === 'anti_switch_back' ? '防回切纠正' : '已自动切换账号'
         addLog('danger', intent.fromAccountId, intent.fromMaskedEmail, title, intent.detail)
         orca.log(
           `[guard] switched ${intent.fromMaskedEmail} -> ${intent.toMaskedEmail} (${intent.reason})`
@@ -345,7 +345,7 @@ export function createGuardWorker(
         return true
       }
 
-      const failDetail = `自动切回 ${intent.toMaskedEmail} 失败（${res.errorCode ?? 'unknown'}）：${res.errorMessage ?? ''}`
+      const failDetail = `自动切换到 ${intent.toMaskedEmail} 失败（${res.errorCode ?? 'unknown'}）：${res.errorMessage ?? ''}`
       addLog('danger', intent.fromAccountId, intent.fromMaskedEmail, '自动切号失败', failDetail)
       orca.log(`[guard] switch failed code=${res.errorCode ?? 'unknown'}`)
       await sendNotification({
@@ -470,32 +470,17 @@ export function createGuardWorker(
     if (disposed || fastCheckInFlight || fullRefreshInFlight || switchInFlight) return
     if (!config.monitoringEnabled || config.mode !== 'auto_protect') return
     if (isGlobalPaused(config, now())) return
-    if (latchedProtectedIds.size === 0 || !config.fallbackAccountId) return
+    if (latchedProtectedIds.size === 0) return
 
     fastCheckInFlight = true
     try {
       const res = await cli.fetchFastCodexSelection()
       if (!res.ok || !res.data.activeAccountId) return
       const activeId = res.data.activeAccountId
-      const policy = normalizePolicy(config.policies[activeId])
-      const isAccountPaused = policy.pausedUntil !== null && policy.pausedUntil > now()
-      if (policy.protected && !isAccountPaused && latchedProtectedIds.has(activeId)) {
-        const activeView = accounts.find((a) => a.id === activeId)
-        const fallbackView = accounts.find((a) => a.id === config.fallbackAccountId)
-        if (fallbackView && fallbackView.id !== activeId && !fallbackView.latchedProtected) {
-          if (rawSnapshot) {
-            rawSnapshot = { ...rawSnapshot, activeAccountId: activeId }
-          }
-          await executeSwitch({
-            fromAccountId: activeId,
-            fromMaskedEmail: activeView?.maskedEmail ?? activeId.slice(0, 8),
-            toAccountId: fallbackView.id,
-            toMaskedEmail: fallbackView.maskedEmail,
-            reason: 'anti_switch_back',
-            detail: `快检发现受保护账号 ${activeView?.maskedEmail ?? activeId.slice(0, 8)} 被重新选中，已立即切回 ${fallbackView.maskedEmail}`
-          })
-          await reevaluateAndEmit()
-        }
+      if (rawSnapshot && latchedProtectedIds.has(activeId)) {
+        // Recheck pauses, reading age and target eligibility with the same rules as a full poll.
+        rawSnapshot = { ...rawSnapshot, activeAccountId: activeId }
+        await reevaluateAndEmit()
       }
     } finally {
       fastCheckInFlight = false
@@ -565,7 +550,7 @@ export function createGuardWorker(
       null,
       nextMode === 'auto_protect' ? '切换为自动保护模式' : '切换为仅监控模式',
       nextMode === 'auto_protect'
-        ? '受保护账号触发阈值后将自动切回备用账号并启用防回切'
+        ? '触发保护时随机切换到符合条件的账号，无候选时尝试备用账号，并启用防回切'
         : '仅监控并预警，不会自动切换默认账号'
     )
     await persistConfig()
@@ -735,7 +720,7 @@ export function createGuardWorker(
     void broadcastSnapshot()
 
     return {
-      deny: `Quota Guard：受保护账号 ${activeAcc.maskedEmail} 已触发额度保护（${activeAcc.stateReason}），请先切回备用账号后再启动 Codex。`
+      deny: `Quota Guard：受保护账号 ${activeAcc.maskedEmail} 已触发额度保护（${activeAcc.stateReason}），请先切换到可用账号后再启动 Codex。`
     }
   })
 
