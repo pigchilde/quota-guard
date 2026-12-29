@@ -1,408 +1,863 @@
 import { assert, describe, test } from 'orca/testing'
-import { parseFullAccountListOutput } from './cli'
-import { evaluateSnapshot } from './engine'
 import {
-  DEFAULT_ACCOUNT_POLICY,
-  DEFAULT_GUARD_CONFIG,
-  DEFAULT_GUARD_SETTINGS,
-  type GuardConfig,
-  type RawOrcaAccountSnapshot
+  computeStatusBarV2,
+  enforceSnapshotByteBudget,
+  evaluateSnapshotV2,
+  reevaluateSwitchAtLastMile,
+  resolveDiscoveryStatus,
+  resolveMetricThreshold,
+  type EvaluateInputV2
+} from './engine'
+import { codexAdapter } from './providers/codex'
+import { makeSnapshot } from '../tests/snapshot'
+import {
+  createEmptyConfigV2,
+  DEFAULT_ACCOUNT_POLICY_V2,
+  DEFAULT_GUARD_SETTINGS_V2,
+  DEFAULT_PROVIDER_POLICY,
+  makeAccountKey,
+  makeGroupLatchKey,
+  MAX_SNAPSHOT_BYTES,
+  normalizeThresholdRule,
+  type RawAccountSnapshot,
+  type RawFullSnapshotV2,
+  type RawProviderParseResult
 } from './types'
 
 const NOW = 1_800_000_000_000
 
-function sampleRawSnapshot(overrides: Partial<RawOrcaAccountSnapshot> = {}): RawOrcaAccountSnapshot {
+function makeCodexAccount(
+  id: string,
+  opts: {
+    sessionRem?: number | null
+    weeklyRem?: number | null
+    weeklyMissing?: boolean
+    isActive?: boolean
+    workspaceCategory?: 'personal' | 'organization' | 'unknown'
+    quotaShareKey?: string | null
+    sharedPoolId?: string | null
+    readingMatchesAccount?: boolean
+    updatedAt?: number
+    sessionResetsAt?: number | null
+    windowMinutes?: number | null
+  } = {}
+): RawAccountSnapshot {
+  const metrics: RawAccountSnapshot['groups'][number]['metrics'] = [
+    {
+      metricKey: 'session',
+      label: '5h',
+      semantic: 'percent_remaining' as const,
+      direction: 'higher_is_better' as const,
+      value: opts.sessionRem !== undefined ? opts.sessionRem : 80,
+      unit: '%' as const,
+      currency: null,
+      windowMinutes: opts.windowMinutes !== undefined ? opts.windowMinutes : 300,
+      windowClass: 'short' as const,
+      resetsAt: opts.sessionResetsAt !== undefined ? opts.sessionResetsAt : NOW + 3600_000,
+      resetTimeRequirement: 'required' as const,
+      updatedAt: opts.updatedAt ?? NOW - 5_000,
+      quality: 'ok' as const,
+      error: null,
+      stableIdentity: true
+    }
+  ]
+  if (!opts.weeklyMissing) {
+    metrics.push({
+      metricKey: 'weekly',
+      label: 'Weekly',
+      semantic: 'percent_remaining' as const,
+      direction: 'higher_is_better' as const,
+      value: opts.weeklyRem !== undefined ? opts.weeklyRem : 80,
+      unit: '%' as const,
+      currency: null,
+      windowMinutes: 10080,
+      windowClass: 'long' as const,
+      resetsAt: NOW + 86400_000,
+      resetTimeRequirement: 'required' as const,
+      updatedAt: opts.updatedAt ?? NOW - 5_000,
+      quality: 'ok' as const,
+      error: null,
+      stableIdentity: true
+    })
+  }
+  return {
+    accountKey: makeAccountKey('codex', { kind: 'host' }, id),
+    providerId: 'codex',
+    rawAccountId: id,
+    isPlatformLevel: false,
+    runtime: { kind: 'host' },
+    displayLabel: `${id}***@example.com`,
+    workspaceLabel: opts.workspaceCategory === 'organization' ? 'Acme Corp' : 'Personal (Plus)',
+    workspaceCategory: opts.workspaceCategory ?? 'personal',
+    quotaShareKey: opts.quotaShareKey !== undefined ? opts.quotaShareKey : `codex:${id}`,
+    isActive: Boolean(opts.isActive),
+    isSelected: Boolean(opts.isActive),
+    readingMatchesAccount: opts.readingMatchesAccount !== false,
+    groups: [
+      {
+        groupId: 'default',
+        label: 'Codex',
+        requiredMetricKeys: ['session', 'weekly'],
+        metrics,
+        sharedPoolId: opts.sharedPoolId ?? null
+      }
+    ]
+  }
+}
+
+function makeRawCodexSnapshot(
+  accounts: RawAccountSnapshot[],
+  overrides: Partial<RawProviderParseResult> = {}
+): RawFullSnapshotV2 {
+  const activeKey = accounts.find((a) => a.isActive)?.accountKey ?? null
   return {
     fetchedAt: NOW,
-    durationMs: 120,
-    activeAccountId: 'friend-1',
-    accounts: [
-      { id: 'friend-1', email: 'alice@example.com', workspaceLabel: 'Personal (Plus)' },
-      { id: 'friend-2', email: 'bob@example.com', workspaceLabel: 'Personal (Plus)' },
-      { id: 'own-1', email: 'owner@example.com', workspaceLabel: 'Personal (Plus)' }
-    ],
-    systemDefaultEmail: 'bob@example.com',
-    readingsByAccountId: {
-      'friend-1': {
-        accountId: 'friend-1',
-        status: 'ok',
-        sessionUsedPercent: 20,
-        sessionResetsAt: NOW + 3 * 3600_000,
-        weeklyUsedPercent: 10,
-        weeklyResetsAt: NOW + 5 * 86400_000,
-        updatedAt: NOW - 10_000,
-        error: null
-      },
-      'friend-2': {
-        accountId: 'friend-2',
-        status: 'ok',
-        sessionUsedPercent: 0,
-        sessionResetsAt: NOW + 5 * 3600_000,
-        weeklyUsedPercent: 0,
-        weeklyResetsAt: NOW + 7 * 86400_000,
-        updatedAt: NOW - 5_000,
-        error: null
-      },
-      'own-1': {
-        accountId: 'own-1',
-        status: 'ok',
-        sessionUsedPercent: 0,
-        sessionResetsAt: NOW + 5 * 3600_000,
-        weeklyUsedPercent: 0,
-        weeklyResetsAt: NOW + 7 * 86400_000,
-        updatedAt: NOW - 5_000,
-        error: null
-      }
-    },
-    ...overrides
-  }
-}
-
-function sampleConfig(overrides: Partial<GuardConfig> = {}): GuardConfig {
-  return {
-    ...DEFAULT_GUARD_CONFIG,
-    mode: 'auto_protect',
-    fallbackAccountId: 'own-1',
-    policies: {
-      'friend-1': { ...DEFAULT_ACCOUNT_POLICY, protected: true },
-      'friend-2': { ...DEFAULT_ACCOUNT_POLICY, protected: true },
-      'own-1': { ...DEFAULT_ACCOUNT_POLICY, protected: false }
-    },
-    ...overrides
-  }
-}
-
-describe('CLI full account list parser', () => {
-  test('matches strictly by accountId and ignores codex-system-default error entry', () => {
-    const cliJson = JSON.stringify({
-      ok: true,
-      result: {
-        codex: {
-          activeAccountId: 'friend-1',
-          accounts: [
-            { id: 'friend-1', email: 'alice@example.com', workspaceLabel: 'Personal (Plus)' },
-            { id: 'own-1', email: 'owner@example.com', workspaceLabel: 'Personal (Plus)' }
-          ],
-          systemDefault: { email: 'bob@example.com' }
+    durationMs: 100,
+    providers: [
+      {
+        providerId: 'codex',
+        displayName: 'Codex',
+        observation: accounts.length > 0 ? 'ready' : 'unconfigured',
+        observationReason: null,
+        accountListAuthoritative: true,
+        capabilities: {
+          display: true,
+          alert: true,
+          manualSwitch: true,
+          autoSwitch: true,
+          launchBlock: true,
+          multiAccount: true,
+          quotaGroups: false,
+          fastCheck: true,
+          switchImpact: 'provider_next_launch'
         },
-        rateLimits: {
-          codex: {
-            status: 'ok',
-            updatedAt: NOW,
-            session: { usedPercent: 45, resetsAt: NOW + 1000 },
-            weekly: { usedPercent: 12, resetsAt: NOW + 2000 },
-            usageMetadata: { readingAccount: { accountId: 'friend-1' } }
-          },
-          inactiveCodexAccounts: [
+        activeAccountKey: activeKey,
+        selectedAccountKey: activeKey,
+        hasWslAccounts: false,
+        accounts,
+        systemDefaultShareKey: null,
+        systemDefaultMaskedLabel: null,
+        parseError: null,
+        ...overrides
+      }
+    ]
+  }
+}
+
+function baseEvalInput(overrides: Partial<EvaluateInputV2> = {}): EvaluateInputV2 {
+  return {
+    now: NOW,
+    locale: 'zh-CN',
+    cliOk: true,
+    cliError: null,
+    cliPath: '/orca',
+    rawSnapshot: null,
+    config: createEmptyConfigV2('v2-test'),
+    settings: { ...DEFAULT_GUARD_SETTINGS_V2 },
+    runtimeRecoveryRequired: false,
+    previousProviders: [],
+    latchedProtectedGroups: new Set(),
+    pendingSelectionsByScope: {},
+    knownActiveProviders: new Set(),
+    missingAccountStreaks: {},
+    emptyProviderStreaks: {},
+    lastValidMetrics: {},
+    scopeStates: {},
+    orcaStatus: {
+      ok: true,
+      running: true,
+      reachable: true,
+      state: 'ready',
+      appVersion: '1.4.326',
+      error: null
+    },
+    pairedEnvironments: [],
+    ...overrides
+  }
+}
+
+describe('Quota Guard 2.0 Policy Engine', () => {
+  test('missing required weekly metric blocks auto-recovery and candidate eligibility', () => {
+    const config = createEmptyConfigV2('b1')
+    config.providers.codex = { ...DEFAULT_PROVIDER_POLICY, mode: 'auto_protect' }
+    const accA = makeAccountKey('codex', { kind: 'host' }, 'a')
+    const accB = makeAccountKey('codex', { kind: 'host' }, 'b')
+    config.accounts[accA] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    config.accounts[accB] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+
+    // A was latched; now session=100% but weekly is MISSING -> must NOT unlatch!
+    // B has session=100% but weekly MISSING -> must NOT be selected as candidate!
+    const raw = makeRawCodexSnapshot([
+      makeCodexAccount('a', { isActive: true, sessionRem: 100, weeklyMissing: true }),
+      makeCodexAccount('b', { isActive: false, sessionRem: 100, weeklyMissing: true })
+    ])
+    const res = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: raw,
+        config,
+        latchedProtectedGroups: new Set([makeGroupLatchKey(accA, 'default')])
+      })
+    )
+    assert.equal(res.nextLatchedProtectedGroups.has(makeGroupLatchKey(accA, 'default')), true)
+    assert.equal(res.switchIntents.length, 0)
+  })
+
+  test('Rev 3 P2-2: null/NaN value never coerces to 0, readingMatchesAccount=false never latches, protected=false clears latch permanently', () => {
+    const config = createEmptyConfigV2('b1')
+    const accA = makeAccountKey('codex', { kind: 'host' }, 'a')
+    const accB = makeAccountKey('codex', { kind: 'host' }, 'b')
+    config.accounts[accA] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    config.accounts[accB] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+
+    const raw = makeRawCodexSnapshot([
+      makeCodexAccount('a', { isActive: true, sessionRem: null, weeklyRem: Number.NaN }),
+      makeCodexAccount('b', {
+        isActive: false,
+        sessionRem: 5,
+        weeklyRem: 5,
+        readingMatchesAccount: false
+      })
+    ])
+    const res = evaluateSnapshotV2(baseEvalInput({ rawSnapshot: raw, config }))
+    assert.equal(res.nextLatchedProtectedGroups.size, 0)
+
+    // After disabling protected, repeated refreshes must NOT rebuild latch even when low
+    config.accounts[accA] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: false }
+    const rawLow = makeRawCodexSnapshot([
+      makeCodexAccount('a', { isActive: true, sessionRem: 5, weeklyRem: 5 })
+    ])
+    const res2 = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: rawLow,
+        config,
+        latchedProtectedGroups: new Set([makeGroupLatchKey(accA, 'default')])
+      })
+    )
+    assert.equal(res2.nextLatchedProtectedGroups.size, 0)
+    const res3 = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: rawLow,
+        config,
+        latchedProtectedGroups: res2.nextLatchedProtectedGroups
+      })
+    )
+    assert.equal(res3.nextLatchedProtectedGroups.size, 0)
+  })
+
+  test('Rev 3 P1-03 & shared pool: blocks unconfirmed org/unknown candidates, enforces check on fallbackAccountKey, and excludes sharedPoolId', () => {
+    const config = createEmptyConfigV2('b1')
+    const accSrc = makeAccountKey('codex', { kind: 'host' }, 'src')
+    const accOrg = makeAccountKey('codex', { kind: 'host' }, 'org')
+    const accShared = makeAccountKey('codex', { kind: 'host' }, 'shared')
+    const accPersonal = makeAccountKey('codex', { kind: 'host' }, 'ok')
+
+    config.providers.codex = {
+      ...DEFAULT_PROVIDER_POLICY,
+      mode: 'auto_protect',
+      fallbackAccountKey: accOrg
+    }
+    config.accounts[accSrc] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    // Org fallback has allowSwitchIn=true but crossWorkspaceConfirmed=false -> MUST be rejected
+    config.accounts[accOrg] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      allowSwitchIn: true,
+      crossWorkspaceConfirmed: false,
+      confirmedWorkspaceCategory: 'organization'
+    }
+    // Shared pool candidate -> MUST be excluded
+    config.accounts[accShared] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+    config.accounts[accPersonal] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+
+    const raw = makeRawCodexSnapshot([
+      makeCodexAccount('src', { isActive: true, sessionRem: 20, sharedPoolId: 'pool-1' }),
+      makeCodexAccount('org', { workspaceCategory: 'organization', sessionRem: 95 }),
+      makeCodexAccount('shared', { sessionRem: 95, sharedPoolId: 'pool-1' })
+    ])
+    const resNoTarget = evaluateSnapshotV2(baseEvalInput({ rawSnapshot: raw, config }))
+    assert.equal(resNoTarget.switchIntents.length, 0)
+
+    // Adding confirmed personal candidate succeeds
+    const rawWithPersonal = makeRawCodexSnapshot([
+      makeCodexAccount('src', { isActive: true, sessionRem: 20, sharedPoolId: 'pool-1' }),
+      makeCodexAccount('org', { workspaceCategory: 'organization', sessionRem: 95 }),
+      makeCodexAccount('ok', { sessionRem: 95 })
+    ])
+    const resOk = evaluateSnapshotV2(baseEvalInput({ rawSnapshot: rawWithPersonal, config }))
+    assert.equal(resOk.switchIntents.length, 1)
+    assert.equal(resOk.switchIntents[0].toAccountKey, accPersonal)
+  })
+
+  test('Rev 3 P2-03: multi-group anti-ping-pong prevents A(gemini breached, 3p ok) <-> B(3p breached, gemini ok) oscillation', () => {
+    const config = createEmptyConfigV2('b1')
+    const accA = makeAccountKey('antigravity', { kind: 'host' }, 'a')
+    const accB = makeAccountKey('antigravity', { kind: 'host' }, 'b')
+    config.providers.antigravity = {
+      ...DEFAULT_PROVIDER_POLICY,
+      mode: 'auto_protect',
+      allowCrossGroupSwitch: true
+    }
+    config.accounts[accA] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      protected: true,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+    config.accounts[accB] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      protected: true,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+
+    const mkMulti = (
+      id: string,
+      gemRem: number,
+      tpRem: number,
+      isActive: boolean
+    ): RawAccountSnapshot => ({
+      accountKey: makeAccountKey('antigravity', { kind: 'host' }, id),
+      providerId: 'antigravity',
+      rawAccountId: id,
+      isPlatformLevel: false,
+      runtime: { kind: 'host' },
+      displayLabel: `${id}***@gmail.com`,
+      workspaceLabel: 'Personal',
+      workspaceCategory: 'personal',
+      quotaShareKey: `agy:${id}`,
+      isActive,
+      isSelected: isActive,
+      readingMatchesAccount: true,
+      groups: [
+        {
+          groupId: 'gemini',
+          label: 'Gemini',
+          requiredMetricKeys: ['gemini-5h'],
+          sharedPoolId: null,
+          metrics: [
             {
-              accountId: 'codex-system-default',
-              rateLimits: { status: 'error', updatedAt: NOW, error: 'expired' }
-            },
+              metricKey: 'gemini-5h',
+              label: '5h',
+              semantic: 'percent_remaining',
+              direction: 'higher_is_better',
+              value: gemRem,
+              unit: '%',
+              currency: null,
+              windowMinutes: 300,
+              windowClass: 'short',
+              resetsAt: NOW + 3600_000,
+              resetTimeRequirement: 'optional_when_unused',
+              updatedAt: NOW - 2000,
+              quality: 'ok',
+              error: null,
+              stableIdentity: true
+            }
+          ]
+        },
+        {
+          groupId: '3p',
+          label: '3P',
+          requiredMetricKeys: ['3p-5h'],
+          sharedPoolId: null,
+          metrics: [
             {
-              accountId: 'own-1',
-              rateLimits: {
-                status: 'ok',
-                updatedAt: NOW,
-                session: { usedPercent: 5, resetsAt: NOW + 1000 },
-                weekly: { usedPercent: 2, resetsAt: NOW + 2000 }
-              }
+              metricKey: '3p-5h',
+              label: '5h',
+              semantic: 'percent_remaining',
+              direction: 'higher_is_better',
+              value: tpRem,
+              unit: '%',
+              currency: null,
+              windowMinutes: 300,
+              windowClass: 'short',
+              resetsAt: NOW + 3600_000,
+              resetTimeRequirement: 'optional_when_unused',
+              updatedAt: NOW - 2000,
+              quality: 'ok',
+              error: null,
+              stableIdentity: true
             }
           ]
         }
-      }
+      ]
     })
 
-    const parsed = parseFullAccountListOutput(cliJson, NOW, 150)
-    assert.equal(parsed.ok, true)
-    if (!parsed.ok) return
-    assert.equal(parsed.snapshot.readingsByAccountId['friend-1']?.sessionUsedPercent, 45)
-    assert.equal(parsed.snapshot.readingsByAccountId['own-1']?.sessionUsedPercent, 5)
-    assert.equal(parsed.snapshot.readingsByAccountId['codex-system-default'], undefined)
-    assert.equal(parsed.snapshot.systemDefaultEmail, 'bob@example.com')
+    const raw: RawFullSnapshotV2 = {
+      fetchedAt: NOW,
+      durationMs: 50,
+      providers: [
+        {
+          providerId: 'antigravity',
+          displayName: 'Antigravity',
+          observation: 'ready',
+          observationReason: null,
+          accountListAuthoritative: true,
+          capabilities: {
+            display: true,
+            alert: true,
+            manualSwitch: true,
+            autoSwitch: true, // simulated future enabled test
+            launchBlock: false,
+            multiAccount: true,
+            quotaGroups: true,
+            fastCheck: true,
+            switchImpact: 'provider_next_launch'
+          },
+          activeAccountKey: accA,
+          selectedAccountKey: accA,
+          hasWslAccounts: false,
+          accounts: [mkMulti('a', 15, 90, true), mkMulti('b', 90, 15, false)],
+          systemDefaultShareKey: null,
+          systemDefaultMaskedLabel: null,
+          parseError: null
+        }
+      ]
+    }
+
+    const res = evaluateSnapshotV2(baseEvalInput({ rawSnapshot: raw, config }))
+    // B's 3p group is breached (15%), so provider-wide switch MUST reject B to prevent ping-pong!
+    assert.equal(res.switchIntents.length, 0)
+  })
+
+  test('authoritative 2-round archiving archives absent accounts and resets allowSwitchIn on reappearance', () => {
+    const config = createEmptyConfigV2('b1')
+    const accGone = makeAccountKey('codex', { kind: 'host' }, 'gone')
+    config.accounts[accGone] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      protected: true,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+
+    // Round 1 authoritative absence -> streak=1, not yet archived
+    const r1 = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: makeRawCodexSnapshot([makeCodexAccount('stay', { isActive: true })]),
+        config,
+        latchedProtectedGroups: new Set([makeGroupLatchKey(accGone, 'default')])
+      })
+    )
+    assert.equal(r1.nextMissingAccountStreaks[accGone], 1)
+    assert.equal(r1.nextConfigAccounts[accGone].archivedAt, null)
+
+    // Non-authoritative error round -> must NOT increment streak or clear latch
+    const rErr = evaluateSnapshotV2(
+      baseEvalInput({
+        cliOk: false,
+        rawSnapshot: makeRawCodexSnapshot([], {
+          observation: 'error',
+          parseError: 'timeout',
+          accountListAuthoritative: false
+        }),
+        config: { ...config, accounts: r1.nextConfigAccounts },
+        missingAccountStreaks: r1.nextMissingAccountStreaks,
+        latchedProtectedGroups: r1.nextLatchedProtectedGroups
+      })
+    )
+    assert.equal(rErr.nextMissingAccountStreaks[accGone], 1)
+    assert.equal(rErr.nextLatchedProtectedGroups.has(makeGroupLatchKey(accGone, 'default')), true)
+
+    // Round 2 authoritative absence -> archived & latch cleared
+    const r2 = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: makeRawCodexSnapshot([makeCodexAccount('stay', { isActive: true })]),
+        config: { ...config, accounts: rErr.nextConfigAccounts },
+        missingAccountStreaks: rErr.nextMissingAccountStreaks,
+        latchedProtectedGroups: rErr.nextLatchedProtectedGroups
+      })
+    )
+    assert.ok(r2.nextConfigAccounts[accGone].archivedAt !== null)
+    assert.equal(r2.nextLatchedProtectedGroups.has(makeGroupLatchKey(accGone, 'default')), false)
+
+    // Reappearance -> unarchived, protected kept, allowSwitchIn RESET to false
+    const rBack = evaluateSnapshotV2(
+      baseEvalInput({
+        rawSnapshot: makeRawCodexSnapshot([
+          makeCodexAccount('stay', { isActive: true }),
+          makeCodexAccount('gone', { isActive: false })
+        ]),
+        config: { ...config, accounts: r2.nextConfigAccounts },
+        missingAccountStreaks: r2.nextMissingAccountStreaks
+      })
+    )
+    assert.equal(rBack.nextConfigAccounts[accGone].archivedAt, null)
+    assert.equal(rBack.nextConfigAccounts[accGone].protected, true)
+    assert.equal(rBack.nextConfigAccounts[accGone].allowSwitchIn, false)
+  })
+
+  test('offline-with-cache status bar never shows normal, spend ordering works, and <220KiB final fallback holds with 0 logs', () => {
+    // 1. Offline with cached active accounts -> warning, never success
+    const snap = makeSnapshot({ cliOk: false, cliError: 'runtime_unavailable' })
+    const bar = computeStatusBarV2({
+      config: snap.config,
+      locale: 'zh-CN',
+      now: NOW,
+      cliOk: false,
+      cliError: 'runtime_unavailable',
+      runtimeRecoveryRequired: false,
+      providers: snap.providers,
+      attentionItems: []
+    })
+    assert.equal(bar.tone, 'warning')
+    assert.match(bar.text, /离线/)
+
+    // 2. lower_is_better spend ordering: warning <= protect <= reserve
+    const spendRule = normalizeThresholdRule(
+      { warning: 50, protect: 20, reserve: 10, unit: 'currency', currency: 'usd' },
+      'lower_is_better'
+    )
+    assert.equal(spendRule.warning, 50)
+    assert.equal(spendRule.protect, 50)
+    assert.equal(spendRule.reserve, 50)
+    assert.equal(spendRule.currency, 'USD')
+
+    // 3. Discovery status helper exits disconnected after 2 consecutive authoritative empty rounds
+    assert.equal(
+      resolveDiscoveryStatus({
+        observation: 'unconfigured',
+        hasManagedAccounts: false,
+        wasKnownActive: true,
+        consecutiveAuthoritativeEmpty: 1
+      }),
+      'disconnected'
+    )
+    assert.equal(
+      resolveDiscoveryStatus({
+        observation: 'unconfigured',
+        hasManagedAccounts: false,
+        wasKnownActive: true,
+        consecutiveAuthoritativeEmpty: 2
+      }),
+      'unconfigured'
+    )
+
+    // 4. Snapshot byte budget final fallback with 0 logs and massive account list -> strictly < 220 KiB
+    const huge = makeSnapshot({ logs: [] })
+    const baseAcc = huge.providers[0].accounts[0]
+    const many = []
+    for (let i = 0; i < 400; i++) {
+      many.push({
+        ...structuredClone(baseAcc),
+        accountKey: `codex:host:bulk-${i}`,
+        rawAccountId: `bulk-${i}`,
+        isActive: i === 0,
+        isSelected: i === 0,
+        state: 'normal' as const,
+        stateReason: 'x'.repeat(120)
+      })
+    }
+    huge.providers[0].accounts = many
+    assert.ok(Buffer.byteLength(JSON.stringify(huge), 'utf8') > MAX_SNAPSHOT_BYTES)
+    const bounded = enforceSnapshotByteBudget(huge)
+    assert.equal(bounded.truncated, true)
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded), 'utf8') < MAX_SNAPSHOT_BYTES)
   })
 })
 
-describe('Quota Guard state machine', () => {
-  test('triggers auto-switch at 5h remaining <= 30% in auto_protect mode', () => {
-    const raw = sampleRawSnapshot()
-    raw.readingsByAccountId['friend-1'].sessionUsedPercent = 70 // 30% remaining
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig({ mode: 'auto_protect' }),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(),
-      lastValidReadings: {},
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: { ok: true, running: true, reachable: true, state: 'ready', appVersion: '1.4.324', error: null },
-      pairedEnvironments: []
+describe('Switch and snapshot regressions', () => {
+  test('rechecks a pending target before redirecting it, and respects the five-minute cooldown', () => {
+    const a = makeCodexAccount('a', { isActive: true })
+    const b = makeCodexAccount('b', { sessionRem: 2 })
+    b.isSelected = true
+    const c = makeCodexAccount('c')
+    const raw = makeRawCodexSnapshot([a, b, c], { selectedAccountKey: b.accountKey })
+    const config = createEmptyConfigV2('test')
+    config.providers.codex = { ...DEFAULT_PROVIDER_POLICY, mode: 'auto_protect' }
+    config.accounts[b.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    config.accounts[c.accountKey] = {
+      ...DEFAULT_ACCOUNT_POLICY_V2,
+      allowSwitchIn: true,
+      confirmedWorkspaceCategory: 'personal'
+    }
+    const input = baseEvalInput({ config, rawSnapshot: raw })
+    const result = evaluateSnapshotV2(input)
+    assert.equal(result.switchIntents.length, 1)
+    const intent = result.switchIntents[0]
+    const pendingSelection = result.nextPendingSelectionsByScope[intent.scopeKey]
+    assert.equal(pendingSelection.targetAccountKey, b.accountKey)
+    const check = () =>
+      reevaluateSwitchAtLastMile({
+        ...input,
+        intent,
+        pendingSelection,
+        fast: {
+          activeAccountKey: a.accountKey,
+          selectedAccountKey: b.accountKey,
+          runtimeCertain: true,
+          knownAccountKeys: [a.accountKey, b.accountKey, c.accountKey]
+        },
+        providerView: result.providers[0],
+        rawProvider: raw.providers[0],
+        scopeState: input.scopeStates[intent.scopeKey]
+      })
+    const redirected = check()
+    assert.ok(redirected.ok)
+    if (redirected.ok) {
+      assert.equal(redirected.intent.fromAccountKey, b.accountKey)
+      assert.equal(redirected.intent.toAccountKey, c.accountKey)
+    }
+    const scope = (input.scopeStates[intent.scopeKey] = {
+      lastSwitchFromKey: c.accountKey,
+      lastSwitchTargetKey: b.accountKey,
+      lastSwitchAt: NOW - 299999,
+      needsResync: false
     })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.state, 'protected')
-    assert.equal(f1.latchedProtected, true)
-    assert.ok(res.switchIntent)
-    assert.equal(res.switchIntent?.toAccountId, 'friend-2')
-    assert.equal(res.switchIntent?.reason, 'threshold_protection')
+    assert.equal(check().ok, false)
+    assert.equal(evaluateSnapshotV2(input).switchIntents.length, 0)
+    scope.lastSwitchAt--
+    assert.equal(check().ok, true)
+    b.groups[0].metrics[0].value = 95
+    assert.equal(check().ok, false)
+    assert.equal(evaluateSnapshotV2(input).switchIntents.length, 0)
   })
 
-  function triggeredInput() {
-    const rawSnapshot = sampleRawSnapshot()
-    rawSnapshot.readingsByAccountId['friend-1'].sessionUsedPercent = 70
-    return {
-      now: NOW, rawSnapshot, cliError: null, config: sampleConfig(),
-      settings: DEFAULT_GUARD_SETTINGS, previousAccounts: [],
-      latchedProtectedIds: new Set<string>(), lastValidReadings: {},
-      lastSwitchAt: null, lastSwitchTargetId: null, orcaStatus: null, pairedEnvironments: []
+  test('Codex attemptedAccount in grace displays cache without trusting it or suppressing real errors afterwards', () => {
+    const a = makeCodexAccount('a', { isActive: true })
+    const config = createEmptyConfigV2('test')
+    config.accounts[a.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    const before = evaluateSnapshotV2(baseEvalInput({ config, rawSnapshot: makeRawCodexSnapshot([a]) }))
+    const provider = codexAdapter.parseFullSnapshot(
+      {
+        codex: {
+          activeAccountId: 'a',
+          activeAccountIdsByRuntime: { host: 'a', wsl: {} },
+          accounts: [{ id: 'a', email: 'a@example.com', managedHomeRuntime: 'host' }]
+        },
+        rateLimits: {
+          codex: {
+            status: 'unavailable',
+            updatedAt: 0,
+            usageMetadata: { attemptedAccount: { accountId: 'a' } }
+          }
+        }
+      },
+      NOW
+    )
+    assert.equal(provider.accounts[0].readingMatchesAccount, false)
+    const input = baseEvalInput({
+      config,
+      rawSnapshot: { providers: [provider], fetchedAt: NOW, durationMs: 10 },
+      previousProviders: before.providers,
+      lastValidMetrics: before.nextLastValidMetrics,
+      scopeStates: {
+        'codex:host': {
+          lastSwitchAt: NOW,
+          lastSwitchTargetKey: a.accountKey,
+          lastSwitchFromKey: null,
+          needsResync: false
+        }
+      }
+    })
+    const during = evaluateSnapshotV2(input)
+    const view = during.providers[0].accounts[0]
+    assert.equal(view.inSwitchGrace, true)
+    assert.equal(view.groups[0].metrics[0].value, 80)
+    assert.equal(view.groups[0].metrics[0].quality, 'refreshing')
+    assert.equal(view.state, 'normal')
+    assert.equal(
+      during.newLogs.some((l) => l.title === '额度数据异常'),
+      false
+    )
+    assert.equal(during.nextLatchedProtectedGroups.size, 0)
+    const latch = makeGroupLatchKey(a.accountKey, 'default')
+    const locked = evaluateSnapshotV2({ ...input, latchedProtectedGroups: new Set([latch]) })
+    assert.ok(locked.nextLatchedProtectedGroups.has(latch))
+    const after = evaluateSnapshotV2({ ...input, now: NOW + 60_000 })
+    assert.equal(after.providers[0].accounts[0].state, 'data_error')
+  })
+
+  test('Codex missing inactive readings cannot appear healthy or borrow system-default quota', () => {
+    const config = createEmptyConfigV2('missing-read')
+    const a = makeCodexAccount('a', { isActive: true })
+    const b = makeCodexAccount('b')
+    config.accounts[b.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    const before = evaluateSnapshotV2(
+      baseEvalInput({ config, rawSnapshot: makeRawCodexSnapshot([a, b]) })
+    )
+    const quota = {
+      status: 'ok',
+      updatedAt: NOW,
+      session: { usedPercent: 10 },
+      weekly: { usedPercent: 10 },
+      usageMetadata: { readingAccount: { accountId: 'a', runtime: 'host' } }
+    }
+    const provider = codexAdapter.parseFullSnapshot(
+      {
+        codex: {
+          activeAccountId: 'a',
+          activeAccountIdsByRuntime: { host: 'a', wsl: {} },
+          accounts: ['a', 'b'].map((id) => ({
+            id,
+            email: id + '@example.com',
+            managedHomeRuntime: 'host'
+          }))
+        },
+        rateLimits: {
+          codex: quota,
+          inactiveCodexAccounts: [{ accountId: 'codex-system-default', rateLimits: quota }]
+        }
+      },
+      NOW
+    )
+    const input = baseEvalInput({
+      config,
+      previousProviders: before.providers,
+      lastValidMetrics: before.nextLastValidMetrics,
+      rawSnapshot: { providers: [provider], fetchedAt: NOW, durationMs: 10 }
+    })
+    const result = evaluateSnapshotV2(input)
+    const missing = result.providers[0].accounts[1]
+    assert.equal(missing.readingMatchesAccount, false)
+    assert.equal(missing.state, 'data_error')
+    assert.deepEqual(
+      missing.groups[0].metrics.map((m) => m.value),
+      [null, null]
+    )
+    assert.ok(result.attentionItems.some((item) => item.accountKey === b.accountKey))
+    assert.equal(result.nextLatchedProtectedGroups.size, 0)
+    const grace = evaluateSnapshotV2({
+      ...input,
+      scopeStates: {
+        'codex:host': {
+          lastSwitchAt: NOW,
+          lastSwitchTargetKey: b.accountKey,
+          lastSwitchFromKey: a.accountKey,
+          needsResync: false
+        }
+      }
+    })
+    const transient = grace.providers[0].accounts[1]
+    assert.equal(transient.inSwitchGrace, true)
+    assert.deepEqual(
+      transient.groups[0].metrics.map((m) => m.quality),
+      ['refreshing', 'refreshing']
+    )
+    assert.equal(grace.nextLatchedProtectedGroups.size, 0)
+  })
+
+  test('a disconnected provider alerts once with or without managed accounts and respects hiding', () => {
+    for (const accounts of [[], [makeCodexAccount('a')]]) {
+      const input = baseEvalInput({
+        rawSnapshot: makeRawCodexSnapshot(accounts, { observation: 'error' }),
+        knownActiveProviders: new Set(['codex'])
+      })
+      const result = evaluateSnapshotV2(input)
+      assert.deepEqual(
+        result.attentionItems.map((i) => i.id),
+        ['att:disconnected:codex']
+      )
+      assert.equal(result.statusBar.tone, 'warning')
+      input.config.providers.codex = { ...DEFAULT_PROVIDER_POLICY, hidden: true }
+      assert.equal(evaluateSnapshotV2(input).attentionItems.length, 0)
+    }
+  })
+
+  test('large custom policy maps, nested policies and provider summaries stay below 220 KiB', () => {
+    const snapshot = makeSnapshot({ logs: [] })
+    const acc = snapshot.providers[0].accounts[0]
+    for (let i = 0; i < 1800; i++) snapshot.config.accounts['codex:host:' + i] = acc.policy
+    const check = () => {
+      const compact = enforceSnapshotByteBudget(snapshot)
+      assert.ok(Buffer.byteLength(JSON.stringify(compact), 'utf8') < MAX_SNAPSHOT_BYTES)
+      assert.equal(compact.truncated, true)
+      return compact
+    }
+    assert.equal(check().providers[0].accounts[0].accountKey, acc.accountKey)
+    assert.ok(Object.keys(snapshot.config.accounts).length >= 1800)
+    acc.policy = { ...acc.policy }
+    acc.policy.groupThresholds = {
+      default: Object.fromEntries(
+        Array.from({ length: 3000 }, (_, i) => [
+          '额度' + i,
+          { unit: 'currency', currency: 'USD', warning: 1, protect: 2, reserve: 3 }
+        ])
+      )
+    }
+    assert.ok((check().omittedAccountCount ?? 0) > 0)
+    snapshot.providers[0].observationReason = '离线'.repeat(100000)
+    check()
+  })
+})
+
+test('offline status fits host limits in both languages even with long CLI errors', () => {
+  for (const locale of ['zh-CN', 'en'] as const) {
+    const bar = computeStatusBarV2({
+      locale, config: createEmptyConfigV2(), now: NOW, cliOk: false,
+      cliError: '连接超时'.repeat(1000), runtimeRecoveryRequired: false,
+      providers: [], attentionItems: []
+    })
+    assert.equal(bar.tone, 'danger')
+    assert.ok(bar.text.length <= 64 && bar.tooltip.length <= 256)
+    assert.ok(bar.text.includes(locale === 'en' ? 'Offline' : '离线'))
+  }
+})
+
+test('unknown windows and mismatched currencies cannot inherit usable thresholds', () => {
+  const config = createEmptyConfigV2()
+  const metric = makeCodexAccount('a').groups[0].metrics[0]
+  const unknown = { ...metric, windowClass: 'none' as const, windowMinutes: null }
+  assert.equal(resolveMetricThreshold(unknown, 'main', DEFAULT_ACCOUNT_POLICY_V2, config).threshold, null)
+  const policy = {
+    ...DEFAULT_ACCOUNT_POLICY_V2,
+    groupThresholds: {
+      main: { spend: { warning: 10, protect: 20, reserve: 30, unit: 'currency' as const, currency: 'USD' } }
     }
   }
+  for (const currency of [null, 'EUR', 'USD']) {
+    const result = resolveMetricThreshold({
+      ...metric, metricKey: 'spend', semantic: 'spend', direction: 'lower_is_better', unit: 'currency', currency
+    }, 'main', policy, config)
+    assert.equal(result.currencyMismatch, currency !== 'USD')
+  }
+})
 
-  test('samples both eligible accounts without a configured fallback', () => {
-    const input = triggeredInput()
-    input.config.fallbackAccountId = null
-    for (const [draw, expected] of [[0, 'friend-2'], [0.499, 'friend-2'], [0.5, 'own-1'], [0.999, 'own-1']] as const) {
-      assert.equal(evaluateSnapshot({ ...input, random: () => draw }).switchIntent?.toAccountId, expected)
-    }
-  })
+test('discovery transitions distinguish first errors, lost subscriptions and confirmed removal', () => {
+  for (const [observation, hasManagedAccounts, wasKnownActive, consecutiveAuthoritativeEmpty, expected] of [
+    ['unconfigured', false, false, 0, 'unconfigured'],
+    ['configured_no_quota', true, false, 0, 'configured_no_quota'],
+    ['error', false, false, 0, 'configured_no_quota'],
+    ['error', true, false, 0, 'disconnected'],
+    ['ready', false, true, 0, 'active'],
+    ['error', true, true, 0, 'disconnected'],
+    ['configured_no_quota', false, true, 0, 'disconnected'],
+    ['unconfigured', false, true, 1, 'disconnected'],
+    ['unconfigured', true, true, 2, 'disconnected'],
+    ['unconfigured', false, true, 2, 'unconfigured']
+  ] as const) {
+    assert.equal(resolveDiscoveryStatus({
+      observation, hasManagedAccounts, wasKnownActive, consecutiveAuthoritativeEmpty
+    }), expected)
+  }
+})
 
-  test('uses fallback only when the ordinary candidate fails a safety check', () => {
-    for (const patch of [
-      { sessionUsedPercent: 65 }, { weeklyUsedPercent: 80 },
-      { weeklyUsedPercent: null }, { updatedAt: NOW - 86400_000 }, { status: 'error' }
-    ]) {
-      const input = triggeredInput()
-      Object.assign(input.rawSnapshot.readingsByAccountId['friend-2'], patch)
-      assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
-    }
-    const input = triggeredInput()
-    input.config.policies['friend-2'].pausedUntil = NOW + 1000
-    assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
-    input.rawSnapshot.readingsByAccountId['own-1'].weeklyUsedPercent = 80
-    const result = evaluateSnapshot(input)
-    assert.equal(result.switchIntent, null)
-    assert.ok(result.notifications.some((n) => n.key === 'no-target:friend-1'))
-  })
-
-  test('respects individual warning thresholds and failed refreshes', () => {
-    const input = triggeredInput()
-    input.config.policies['friend-2'].weeklyWarningPercent = 50
-    input.rawSnapshot.readingsByAccountId['friend-2'].weeklyUsedPercent = 50
-    assert.equal(evaluateSnapshot(input).switchIntent?.toAccountId, 'own-1')
-    assert.equal(evaluateSnapshot({ ...input, cliError: 'timeout' }).switchIntent, null)
-  })
-
-  test('keeps rapid burn exclusion when fast check reuses the same reading', () => {
-    const input = triggeredInput()
-    const reading = input.rawSnapshot.readingsByAccountId['friend-2']
-    const prev = { ...reading, updatedAt: NOW - 30000 }
-    reading.sessionUsedPercent = 15
-    const first = evaluateSnapshot({ ...input, lastValidReadings: { 'friend-2': prev } })
-    assert.equal(first.switchIntent?.toAccountId, 'own-1')
-    const next = evaluateSnapshot({
-      ...input, previousAccounts: first.accounts, lastValidReadings: first.nextLastValidReadings,
-      latchedProtectedIds: first.nextLatchedProtectedIds
-    })
-    assert.equal(next.switchIntent?.toAccountId, 'own-1')
-    assert.equal(next.switchIntent?.reason, 'anti_switch_back')
-  })
-
-  test('never switches in monitor_only mode even when breached', () => {
-    const raw = sampleRawSnapshot()
-    raw.readingsByAccountId['friend-1'].sessionUsedPercent = 92 // 8% remaining
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig({ mode: 'monitor_only' }),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(),
-      lastValidReadings: {},
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: null,
-      pairedEnvironments: []
-    })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.state, 'breached')
-    assert.equal(res.switchIntent, null)
-    assert.equal(res.needsWorkingAgentCheck, true)
-  })
-
-  test('does NOT auto-recover if 5h reset to 100% while weekly is still <= 15%', () => {
-    const raw = sampleRawSnapshot({ activeAccountId: 'own-1' })
-    raw.readingsByAccountId['friend-1'].sessionUsedPercent = 0 // 100% remaining
-    raw.readingsByAccountId['friend-1'].weeklyUsedPercent = 92 // 8% remaining
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig(),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(['friend-1']),
-      lastValidReadings: {},
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: null,
-      pairedEnvironments: []
-    })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.state, 'breached')
-    assert.equal(res.nextLatchedProtectedIds.has('friend-1'), true)
-  })
-
-  test('recovers only when BOTH 5h and weekly are healthy and never switches back to friend account', () => {
-    const raw = sampleRawSnapshot({ activeAccountId: 'own-1' })
-    raw.readingsByAccountId['friend-1'].sessionUsedPercent = 10 // 90% remaining
-    raw.readingsByAccountId['friend-1'].weeklyUsedPercent = 20 // 80% remaining
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig(),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(['friend-1']),
-      lastValidReadings: {},
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: null,
-      pairedEnvironments: []
-    })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.state, 'normal')
-    assert.equal(res.nextLatchedProtectedIds.has('friend-1'), false)
-    assert.equal(res.switchIntent, null)
-  })
-
-  test('preserves latched protection on error or stale readings (never treats as 100%)', () => {
-    const raw = sampleRawSnapshot({ activeAccountId: 'friend-1' })
-    raw.readingsByAccountId['friend-1'] = {
-      accountId: 'friend-1',
-      status: 'error',
-      sessionUsedPercent: null,
-      sessionResetsAt: null,
-      weeklyUsedPercent: null,
-      weeklyResetsAt: null,
-      updatedAt: 0,
-      error: 'token expired'
-    }
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig(),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(['friend-1']),
-      lastValidReadings: {},
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: null,
-      pairedEnvironments: []
-    })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.state, 'data_error')
-    assert.equal(f1.sessionRemaining, null)
-    assert.equal(res.nextLatchedProtectedIds.has('friend-1'), true)
-    assert.equal(res.switchIntent?.reason, 'anti_switch_back')
-  })
-
-  test('uses post-switch transient grace window so empty reading right after switch is not data_error', () => {
-    const raw = sampleRawSnapshot({ activeAccountId: 'own-1' })
-    raw.readingsByAccountId['own-1'] = {
-      accountId: 'own-1',
-      status: 'unknown',
-      sessionUsedPercent: null,
-      sessionResetsAt: null,
-      weeklyUsedPercent: null,
-      weeklyResetsAt: null,
-      updatedAt: 0,
-      error: null
-    }
-    const cachedOwn = {
-      accountId: 'own-1',
-      status: 'ok' as const,
-      sessionUsedPercent: 12,
-      sessionResetsAt: NOW + 3600_000,
-      weeklyUsedPercent: 5,
-      weeklyResetsAt: NOW + 86400_000,
-      updatedAt: NOW - 10_000,
-      error: null
-    }
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig({
-        policies: {
-          'own-1': { ...DEFAULT_ACCOUNT_POLICY, protected: true }
-        }
-      }),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(),
-      lastValidReadings: { 'own-1': cachedOwn },
-      lastSwitchAt: NOW - 3000,
-      lastSwitchTargetId: 'own-1',
-      orcaStatus: null,
-      pairedEnvironments: []
-    })
-
-    const own = res.accounts.find((a) => a.id === 'own-1')!
-    assert.equal(own.inSwitchGrace, true)
-    assert.equal(own.state, 'normal')
-    assert.equal(own.sessionRemaining, 88)
-  })
-
-  test('detects rapid burn spike (>=10% in <=10 min) and flags systemDefault conflict in envCheck', () => {
-    const raw = sampleRawSnapshot()
-    raw.readingsByAccountId['friend-1'].sessionUsedPercent = 32 // 68% remaining (above 35% warn)
-    raw.readingsByAccountId['friend-1'].updatedAt = NOW
-
-    const prevReading = {
-      ...raw.readingsByAccountId['friend-1'],
-      sessionUsedPercent: 20,
-      updatedAt: NOW - 120_000 // +12% in 2 min
-    }
-
-    const res = evaluateSnapshot({
-      now: NOW,
-      rawSnapshot: raw,
-      cliError: null,
-      config: sampleConfig(),
-      settings: DEFAULT_GUARD_SETTINGS,
-      previousAccounts: [],
-      latchedProtectedIds: new Set(),
-      lastValidReadings: { 'friend-1': prevReading },
-      lastSwitchAt: null,
-      lastSwitchTargetId: null,
-      orcaStatus: { ok: true, running: true, reachable: true, state: 'ready', appVersion: '1.4.324', error: null },
-      pairedEnvironments: [{ id: 'env-1', name: 'remote-dev-box', hostPlatform: 'darwin' }]
-    })
-
-    const f1 = res.accounts.find((a) => a.id === 'friend-1')!
-    assert.equal(f1.rapidBurnDetected, true)
-    assert.equal(f1.state, 'warning')
-
-    const sysCheck = res.envCheck.items.find((i) => i.id === 'system-default')
-    assert.equal(sysCheck?.status, 'warning')
-    const remoteCheck = res.envCheck.items.find((i) => i.id === 'paired-environments')
-    assert.equal(remoteCheck?.status, 'warning')
-    assert.equal(res.envCheck.overall, 'partial')
-  })
+test('reclassifying a personal candidate revokes the persisted grant before selection', () => {
+  const candidate = makeCodexAccount('target', { workspaceCategory: 'organization' })
+  const config = createEmptyConfigV2()
+  config.providers.codex = { ...DEFAULT_PROVIDER_POLICY, mode: 'auto_protect' }
+  const source = makeCodexAccount('source', { isActive: true, sessionRem: 10 })
+  config.accounts[source.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+  config.accounts[candidate.accountKey] = {
+    ...DEFAULT_ACCOUNT_POLICY_V2, allowSwitchIn: true,
+    crossWorkspaceConfirmed: true, confirmedWorkspaceCategory: 'personal'
+  }
+  const result = evaluateSnapshotV2(baseEvalInput({
+    config, rawSnapshot: makeRawCodexSnapshot([source, candidate])
+  }))
+  assert.equal(result.switchIntents.length, 0)
+  assert.equal(result.configChanged, true)
+  const policy = result.nextConfigAccounts[candidate.accountKey]
+  assert.equal(policy.allowSwitchIn, false)
+  assert.equal(policy.crossWorkspaceConfirmed, false)
+  assert.equal(policy.confirmedWorkspaceCategory, null)
 })

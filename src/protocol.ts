@@ -1,32 +1,64 @@
-import type { AccountPolicy, GuardMode, GuardSnapshot } from './types'
+import type { SwitchVerifyState } from './providers/types'
+import type {
+  AccountKey,
+  AccountPolicyPatchInput,
+  AccountViewV2,
+  GlobalPolicyConfig,
+  GuardSnapshotV2,
+  ProviderId,
+  ProviderPolicyConfig
+} from './types'
 
 export type PausePreset = 'none' | '30m' | '1h' | 'tomorrow'
 
-export interface UpdateAccountPolicyInput {
-  accountId: string
-  patch: Partial<AccountPolicy>
+export interface SetProviderPolicyInput {
+  providerId: ProviderId
+  patch: Partial<ProviderPolicyConfig>
 }
 
-export interface SwitchFallbackResult {
+export interface SetProviderPauseInput {
+  providerId: ProviderId
+  preset: PausePreset
+}
+
+export interface SetAccountPolicyInput {
+  accountKey: AccountKey
+  patch: AccountPolicyPatchInput
+}
+
+export interface SwitchAccountNowInput {
+  providerId: ProviderId
+  targetAccountKey: AccountKey
+}
+
+export interface SwitchAccountNowResult {
   ok: boolean
+  verifyState: SwitchVerifyState | null
   message: string
-  snapshot: GuardSnapshot
+  snapshot: GuardSnapshotV2
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    'guard.getSnapshot': { output: GuardSnapshot }
-    'guard.refresh': { output: GuardSnapshot }
-    'guard.setMonitoringEnabled': { input: { enabled: boolean }; output: GuardSnapshot }
-    'guard.setMode': { input: { mode: GuardMode }; output: GuardSnapshot }
-    'guard.setPause': { input: { preset: PausePreset }; output: GuardSnapshot }
-    'guard.setFallbackAccount': { input: { accountId: string | null }; output: GuardSnapshot }
-    'guard.updateAccountPolicy': { input: UpdateAccountPolicyInput; output: GuardSnapshot }
-    'guard.clearLogs': { output: GuardSnapshot }
-    'guard.switchToFallbackNow': { output: SwitchFallbackResult }
-    'guard.recheckEnvironment': { output: GuardSnapshot }
+    'guard.getSnapshot': { output: GuardSnapshotV2 }
+    'guard.refresh': { output: GuardSnapshotV2 }
+    'guard.recheckEnvironment': { output: GuardSnapshotV2 }
+    'guard.setGlobalPolicy': { input: Partial<GlobalPolicyConfig>; output: GuardSnapshotV2 }
+    'guard.setGlobalPause': { input: { preset: PausePreset }; output: GuardSnapshotV2 }
+    'guard.setProviderPolicy': { input: SetProviderPolicyInput; output: GuardSnapshotV2 }
+    'guard.setProviderPause': { input: SetProviderPauseInput; output: GuardSnapshotV2 }
+    'guard.setAccountPolicy': { input: SetAccountPolicyInput; output: GuardSnapshotV2 }
+    'guard.switchAccountNow': { input: SwitchAccountNowInput; output: SwitchAccountNowResult }
+    'guard.acknowledgeMigrationReview': { output: GuardSnapshotV2 }
+    'guard.acknowledgeRuntimeRecovery': { output: GuardSnapshotV2 }
+    'guard.getAccountDetail': { input: { accountKey: AccountKey }; output: AccountViewV2 | null }
+    'guard.dismissDisconnectedProvider': {
+      input: { providerId: ProviderId }
+      output: GuardSnapshotV2
+    }
+    'guard.clearLogs': { output: GuardSnapshotV2 }
   }
   interface PluginPanelEvents {
-    'guard.updated': GuardSnapshot
+    'guard.updated': GuardSnapshotV2
   }
 }
