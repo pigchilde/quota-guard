@@ -67,7 +67,7 @@ import {
 } from './types'
 
 const STATUS_BAR_ID = 'quota-guard-status'
-export const PLUGIN_VERSION = '2.0.0'
+export const PLUGIN_VERSION = '2.0.1'
 const MAX_LOGS = 100
 const NOTIFICATION_COOLDOWN_MS = 3 * 60 * 1000
 const ENV_CHECK_TTL_MS = 5 * 60 * 1000

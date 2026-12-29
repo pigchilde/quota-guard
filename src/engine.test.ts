@@ -746,6 +746,55 @@ describe('Switch and snapshot regressions', () => {
     assert.equal(grace.nextLatchedProtectedGroups.size, 0)
   })
 
+  test('switching away from a breach keeps protection and labels the other account in the bar', () => {
+    const old = makeCodexAccount('old', { sessionRem: 9 })
+    const current = makeCodexAccount('current', { isActive: true, sessionRem: 60 })
+    const config = createEmptyConfigV2()
+    config.accounts[old.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    config.accounts[current.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    const input = baseEvalInput({ config, locale: 'en', rawSnapshot: makeRawCodexSnapshot([old, current]) })
+    const result = evaluateSnapshotV2(input)
+    assert.equal(result.nextLatchedProtectedGroups.has(makeGroupLatchKey(old.accountKey, 'default')), true)
+    assert.equal(result.attentionItems[0].severity, 'danger')
+    assert.equal(result.statusBar.tone, 'neutral')
+    assert.equal(result.statusBar.text, 'QG · 1 alert (other account)')
+    assert.match(result.statusBar.tooltip, /Other account.*old.*5h 9%/)
+    assert.equal(evaluateSnapshotV2({ ...input, locale: 'zh-CN' }).statusBar.text, 'QG · 其他账号 1 项预警')
+
+    current.groups[0].metrics[0].value = 33
+    const mixed = evaluateSnapshotV2(input)
+    assert.equal(mixed.attentionItems.length, 2)
+    assert.equal(mixed.statusBar.text, 'QG · 1 alert')
+    assert.equal(mixed.statusBar.tone, 'warning')
+    assert.match(mixed.statusBar.tooltip, /current.*Other account.*old/)
+    current.groups[0].metrics[0].value = 8
+    assert.equal(evaluateSnapshotV2(input).statusBar.tone, 'danger')
+  })
+
+  test('pinned, selected, shared and unconfirmed accounts retain their alert severity', () => {
+    const old = makeCodexAccount('old', { sessionRem: 9 })
+    const current = makeCodexAccount('current', { isActive: true })
+    const config = createEmptyConfigV2()
+    config.accounts[old.accountKey] = { ...DEFAULT_ACCOUNT_POLICY_V2, protected: true }
+    const input = baseEvalInput({ config, rawSnapshot: makeRawCodexSnapshot([old, current]) })
+    const { providers, attentionItems } = evaluateSnapshotV2(input)
+    const bar = () => computeStatusBarV2({ ...input, providers, attentionItems })
+    const p = providers[0]
+    config.global.statusBarMode = 'pinned'
+    config.global.pinnedTarget = { providerId: 'codex', accountKey: old.accountKey }
+    assert.equal(bar().tone, 'danger')
+    config.global.statusBarMode = 'auto'
+    assert.equal(bar().tone, 'neutral')
+    p.accounts[0].isSelected = true
+    assert.equal(bar().tone, 'danger')
+    p.accounts[0].isSelected = false
+    p.accounts[0].quotaShareKey = current.quotaShareKey
+    assert.equal(bar().tone, 'danger')
+    p.accounts[0].quotaShareKey = null
+    p.activeAccountKey = null
+    assert.equal(bar().tone, 'danger')
+  })
+
   test('a disconnected provider alerts once with or without managed accounts and respects hiding', () => {
     for (const accounts of [[], [makeCodexAccount('a')]]) {
       const input = baseEvalInput({

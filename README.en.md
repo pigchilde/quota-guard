@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="112" height="112" alt="Quota Guard" />
 </p>
 
-# Quota Guard 2.0 (Orca Plugin)
+# Quota Guard 2.0.1 (Orca Plugin)
 
 [简体中文](README.md) · **English**
 
@@ -25,6 +25,7 @@ Quota Guard is a multi-provider AI quota monitoring and safe auto-protection plu
 
 ## Key Features
 
+- **Status bar alerts** — After a switch, if only other accounts with separate quotas have alerts, the bell shows a gray count labeled “other account” or “other accounts”. Hover for details or open the sidebar for the full list.
 - **Zero-config discovery**: Single `orca account list --json` poll separates active providers, configured no-quota providers (collapsed calmly without alerts), and disconnected providers.
 - **Safe defaults & cross-organization guard**:
   - Splits **Protect Account** and **Allow Switch-In**; newly added accounts never enter the switch pool automatically.

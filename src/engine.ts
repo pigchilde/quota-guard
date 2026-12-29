@@ -1038,6 +1038,25 @@ export function buildEnvironmentCheckReportV2(input: {
   return { checkedAt: now, overall, summary, items }
 }
 
+// De-emphasize only confirmed inactive host accounts with no known shared quota.
+function otherAccountKeys(providers: ProviderViewV2[], config: GuardConfigV2): Set<AccountKey> {
+  const keys = new Set<AccountKey>()
+  const pinnedKey = config.global.statusBarMode === 'pinned' ? config.global.pinnedTarget?.accountKey : null
+  for (const p of providers) {
+    const current = p.accounts.find((a) => a.isActive && a.accountKey === p.activeAccountKey)
+    if (!current || current.runtime.kind !== 'host' || p.needsResync) continue
+    const pools = new Set(current.groups.map((g) => g.sharedPoolId).filter(Boolean))
+    for (const a of p.accounts) {
+      if (a.isActive || a.isSelected || a.isPlatformLevel || a.runtime.kind !== 'host') continue
+      if (a.accountKey === pinnedKey || a.accountKey === p.pendingSelection?.targetAccountKey) continue
+      if (a.quotaShareKey && a.quotaShareKey === current.quotaShareKey) continue
+      if (a.groups.some((g) => pools.has(g.sharedPoolId))) continue
+      keys.add(a.accountKey)
+    }
+  }
+  return keys
+}
+
 export function computeStatusBarV2(input: {
   config: GuardConfigV2
   locale: ResolvedLocale
@@ -1088,6 +1107,8 @@ export function computeStatusBarV2(input: {
     (p) => p.discoveryStatus === 'active' && !p.policy.hidden
   )
   const hasCachedData = activeProviders.some((p) => p.accounts.length > 0)
+  const alertText = (key: string, n: number) =>
+    tr(locale, locale === 'en' && n === 1 ? `${key}.one` : key, { n })
 
   // Rev 2/3 P2-04: Offline MUST NEVER show "normal", even with cached snapshots!
   if (!cliOk) {
@@ -1103,7 +1124,7 @@ export function computeStatusBarV2(input: {
     }
     if (attentionItems.length > 0) {
       return {
-        text: tr(locale, 'status.offline.alert', { n: attentionItems.length }).slice(0, 64),
+        text: alertText('status.offline.alert', attentionItems.length).slice(0, 64),
         tone: 'danger',
         tooltip: `${zh ? 'CLI 离线（展示缓存）' : 'CLI Offline (cached)'} · ${cliError ?? ''}`.slice(0, 256)
       }
@@ -1118,16 +1139,30 @@ export function computeStatusBarV2(input: {
     }
   }
 
-  // Attention items present
+  // Prioritize current alerts without changing the panel's list or protection state.
   if (attentionItems.length > 0) {
-    const hasDanger = attentionItems.some((a) => a.severity === 'danger')
-    const topLines = attentionItems
+    const otherKeys = otherAccountKeys(activeProviders, config)
+    const primary: AttentionItemV2[] = []
+    const other: AttentionItemV2[] = []
+    for (const item of attentionItems) {
+      if (item.accountKey && otherKeys.has(item.accountKey)) other.push(item)
+      else primary.push(item)
+    }
+    const otherLabel = tr(locale, 'status.other')
+    const topLines = [...primary, ...other]
       .slice(0, 3)
-      .map((a) => `${a.providerName} ${a.displayLabel}: ${a.reason}`)
+      .map((a, index) => {
+        const prefix = index >= primary.length ? `${otherLabel} · ` : ''
+        return `${prefix}${a.providerName} ${a.displayLabel}: ${a.reason}`
+      })
       .join(' | ')
+    const summary = primary.length
+      ? alertText('status.alert', primary.length)
+      : alertText('status.other.alert', other.length)
+    const hasDanger = primary.some((a) => a.severity === 'danger')
     return {
-      text: tr(locale, 'status.alert', { n: attentionItems.length }).slice(0, 64),
-      tone: hasDanger ? 'danger' : 'warning',
+      text: summary.slice(0, 64),
+      tone: hasDanger ? 'danger' : primary.length ? 'warning' : 'neutral',
       tooltip: `Quota Guard · ${topLines}`.slice(0, 256)
     }
   }

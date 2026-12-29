@@ -33,7 +33,7 @@ export function makeSnapshot(overrides: Partial<GuardSnapshotV2> = {}): GuardSna
 
   return {
     schemaVersion: 2,
-    version: '2.0.0',
+    version: '2.0.1',
     updatedAt: BASE_TIME,
     locale: 'zh-CN',
     cliOk: true,

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "quota-guard",
   "name": "Quota Guard",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Monitor AI coding quotas across Orca providers, get rapid usage alerts, and safely auto-switch eligible host accounts before limits run out.",
   "author": {
     "name": "Wynn King Wang",
@@ -51,7 +51,7 @@
       {
         "id": "quota-guard-status",
         "text": "QG ...",
-        "icon": "gauge",
+        "icon": "bell",
         "tone": "neutral",
         "tooltip": "Quota Guard: Loading multi-provider quotas...",
         "alignment": "left",
